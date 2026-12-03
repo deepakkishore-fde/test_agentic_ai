@@ -1,0 +1,318 @@
+name: Jira Agentic AI POC
+
+on:
+  create:
+  workflow_dispatch:
+    inputs:
+      jira_key:
+        description: "Jira Story key for manual run (for example SCRUM-123)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.ref_type == 'branch' &&
+       startsWith(github.event.ref, 'agentic/'))
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Extract Jira key
+        id: jira
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CREATED_BRANCH: ${{ github.event.ref }}
+          MANUAL_JIRA_KEY: ${{ inputs.jira_key }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "create" ]]; then
+            JIRA_KEY="${CREATED_BRANCH#agentic/}"
+          else
+            JIRA_KEY="${MANUAL_JIRA_KEY:-}"
+          fi
+          if [[ ! "$JIRA_KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
+            echo "Invalid or missing Jira key: $JIRA_KEY"
+            exit 1
+          fi
+          echo "jira_key=$JIRA_KEY" >> "$GITHUB_OUTPUT"
+          echo "Jira key validated: $JIRA_KEY"
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Validate GitHub App authentication
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          gh api "/repos/${GITHUB_REPOSITORY}" \
+            --jq '"Authenticated repository: " + .full_name'
+
+          echo "GitHub App authentication successful."
+
+      - name: Retrieve approved Jira Story context
+        id: jira-context
+        shell: bash
+        env:
+          JIRA_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_CLOUD_ID: ${{ vars.JIRA_CLOUD_ID }}
+          JIRA_EMAIL: ${{ vars.JIRA_SERVICE_EMAIL }}
+          JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+          ACCEPTANCE_FIELD: ${{ vars.JIRA_FIELD_ACCEPTANCE_CRITERIA }}
+          TECH_FIELD: ${{ vars.JIRA_FIELD_TECHNICAL_SPEC }}
+          UIUX_FIELD: ${{ vars.JIRA_FIELD_UI_UX }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${JIRA_KEY:-}" ]]; then
+            echo "Jira key is empty."
+            exit 1
+          fi
+
+          FIELDS="summary,description,status,issuetype,updated,${ACCEPTANCE_FIELD},${TECH_FIELD},${UIUX_FIELD}"
+
+          HTTP_STATUS=$(curl \
+            --silent \
+            --show-error \
+            --output jira-response.json \
+            --write-out "%{http_code}" \
+            --user "${JIRA_EMAIL}:${JIRA_TOKEN}" \
+            --header "Accept: application/json" \
+            "https://api.atlassian.com/ex/jira/${JIRA_CLOUD_ID}/rest/api/3/issue/${JIRA_KEY}?fields=${FIELDS}")
+
+          if [[ "$HTTP_STATUS" != "200" ]]; then
+            echo "Jira request failed. HTTP status: $HTTP_STATUS"
+            exit 1
+          fi
+
+          echo "Approved Jira Story context retrieved successfully."
+      - name: Validate Jira Story
+        shell: bash
+        env:
+          EXPECTED_JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+          ALLOWED_JIRA_STATUS: ${{ vars.JIRA_ALLOWED_STATUS }}
+        run: |
+          set -euo pipefail
+
+          KEY=$(jq -r '.key // empty' jira-response.json)
+          SUMMARY=$(jq -r '.fields.summary // empty' jira-response.json)
+          STATUS=$(jq -r '.fields.status.name // empty' jira-response.json)
+          TYPE=$(jq -r '.fields.issuetype.name // empty' jira-response.json)
+
+          echo "Jira Key: $KEY"
+          echo "Summary: $SUMMARY"
+          echo "Status: $STATUS"
+          echo "Work Type: $TYPE"
+          echo "Allowed Status: ${ALLOWED_JIRA_STATUS:-NOT_CONFIGURED}"
+
+          if [[ -z "${ALLOWED_JIRA_STATUS:-}" ]]; then
+            echo "CONFIGURATION ERROR: JIRA_ALLOWED_STATUS is not configured."
+            exit 1
+          fi
+
+          if [[ "$KEY" != "$EXPECTED_JIRA_KEY" ]]; then
+            echo "SECURITY CHECK FAILED: Jira key mismatch."
+            exit 1
+          fi
+
+          if [[ "$STATUS" != "$ALLOWED_JIRA_STATUS" ]]; then
+            echo "SECURITY CHECK FAILED: expected '$ALLOWED_JIRA_STATUS', received '$STATUS'."
+            exit 1
+          fi
+
+          if [[ "$TYPE" != "Story" ]]; then
+            echo "SECURITY CHECK FAILED: work item is not a Story."
+            exit 1
+          fi
+
+          echo "Jira Story validation successful."
+      - name: Verify Jira content fields
+        shell: bash
+        env:
+          ACCEPTANCE_FIELD: ${{ vars.JIRA_FIELD_ACCEPTANCE_CRITERIA }}
+          TECH_FIELD: ${{ vars.JIRA_FIELD_TECHNICAL_SPEC }}
+          UIUX_FIELD: ${{ vars.JIRA_FIELD_UI_UX }}
+        run: |
+          set -euo pipefail
+          echo "Description present: $(jq '.fields.description != null' jira-response.json)"
+          echo "Acceptance Criteria present: $(jq --arg field "$ACCEPTANCE_FIELD" '.fields[$field] != null' jira-response.json)"
+          echo "Technical Specification present: $(jq --arg field "$TECH_FIELD" '.fields[$field] != null' jira-response.json)"
+          echo "UI/UX Details present: $(jq --arg field "$UIUX_FIELD" '.fields[$field] != null' jira-response.json)"
+
+      - name: Build canonical Gate 1 context
+        id: build-context
+        shell: bash
+        env:
+          ACCEPTANCE_FIELD: ${{ vars.JIRA_FIELD_ACCEPTANCE_CRITERIA }}
+          TECH_FIELD: ${{ vars.JIRA_FIELD_TECHNICAL_SPEC }}
+          UIUX_FIELD: ${{ vars.JIRA_FIELD_UI_UX }}
+        run: |
+          set -euo pipefail
+          INPUT="jira-response.json"
+          OUTPUT="agent-context.json"
+          [[ -s "$INPUT" ]] || { echo "GATE 1 ERROR: jira-response.json is missing or empty."; exit 1; }
+          jq empty "$INPUT"
+          jq --arg ac "$ACCEPTANCE_FIELD" --arg tech "$TECH_FIELD" --arg uiux "$UIUX_FIELD" '
+            def textify:
+              if . == null then ""
+              elif type == "string" then .
+              elif type == "object" then [.. | objects | select(.type? == "text") | .text] | join("\n")
+              elif type == "array" then map(if type == "string" then . else tostring end) | join("\n")
+              else tostring end;
+            {
+              schemaVersion: "1.0",
+              source: {system: "Jira Cloud", jiraKey: (.key // ""), updatedAt: (.fields.updated // null)},
+              requirement: {
+                summary: (.fields.summary // ""),
+                description: (.fields.description | textify),
+                acceptanceCriteria: (.fields[$ac] | textify),
+                technicalSpecification: (.fields[$tech] | textify),
+                uiUxDetails: (.fields[$uiux] | textify)
+              },
+              classification: {status: (.fields.status.name // ""), workType: (.fields.issuetype.name // "")}
+            }
+          ' "$INPUT" > "$OUTPUT"
+          [[ -s "$OUTPUT" ]] || { echo "GATE 1 ERROR: agent-context.json was not generated."; exit 1; }
+          jq empty "$OUTPUT"
+          echo "Canonical Gate 1 context created successfully."
+
+      - name: Validate canonical Gate 1 context
+        shell: bash
+        env:
+          EXPECTED_JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+          ALLOWED_JIRA_STATUS: ${{ vars.JIRA_ALLOWED_STATUS }}
+        run: |
+          set -euo pipefail
+          INPUT="agent-context.json"
+          [[ -s "$INPUT" ]] || { echo "GATE 1 ERROR: agent-context.json is missing or empty."; exit 1; }
+          jq empty "$INPUT"
+          SCHEMA=$(jq -r '.schemaVersion // empty' "$INPUT")
+          KEY=$(jq -r '.source.jiraKey // empty' "$INPUT")
+          STATUS=$(jq -r '.classification.status // empty' "$INPUT")
+          TYPE=$(jq -r '.classification.workType // empty' "$INPUT")
+          [[ "$SCHEMA" == "1.0" ]] || { echo "GATE 1 ERROR: unsupported schema: $SCHEMA"; exit 1; }
+          [[ "$KEY" == "$EXPECTED_JIRA_KEY" ]] || { echo "SECURITY CHECK FAILED: Jira key mismatch."; exit 1; }
+          [[ -n "${ALLOWED_JIRA_STATUS:-}" ]] || { echo "CONFIGURATION ERROR: JIRA_ALLOWED_STATUS is empty."; exit 1; }
+          [[ "$STATUS" == "$ALLOWED_JIRA_STATUS" ]] || { echo "SECURITY CHECK FAILED: expected '$ALLOWED_JIRA_STATUS', received '$STATUS'."; exit 1; }
+          [[ "$TYPE" == "Story" ]] || { echo "SECURITY CHECK FAILED: Jira work item is not a Story."; exit 1; }
+          echo "Canonical Gate 1 context validation successful."
+
+      - name: Freeze Gate 1 requirements
+        id: requirements
+        shell: bash
+        env:
+          JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+        run: |
+          set -euo pipefail
+          OUTDIR=".control/${JIRA_KEY}"
+          mkdir -p "$OUTDIR"
+          jq -S '.' agent-context.json > "$OUTDIR/requirements.json"
+          HASH=$(sha256sum "$OUTDIR/requirements.json" | awk '{print $1}')
+          printf '%s  requirements.json\n' "$HASH" > "$OUTDIR/requirements.sha256"
+          echo "requirements_sha=$HASH" >> "$GITHUB_OUTPUT"
+          echo "Requirements snapshot created: $HASH"
+
+      - name: Generate Gate 1 provenance
+        shell: bash
+        env:
+          JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+          REQUIREMENTS_SHA: ${{ steps.requirements.outputs.requirements_sha }}
+        run: |
+          set -euo pipefail
+          OUTDIR=".control/${JIRA_KEY}"
+          JIRA_UPDATED=$(jq -r '.source.updatedAt // "Missing"' agent-context.json)
+          jq -n --arg jiraKey "$JIRA_KEY" --arg jiraUpdated "$JIRA_UPDATED" --arg requirementsSha "$REQUIREMENTS_SHA" \
+            --arg repository "$GITHUB_REPOSITORY" --arg commitSha "$GITHUB_SHA" --arg workflow "$GITHUB_WORKFLOW" \
+            --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" '
+            {schemaVersion:"1.0",gate:"GATE_1_INTAKE_CONTROL",jiraKey:$jiraKey,jiraUpdatedAt:$jiraUpdated,
+             requirementsSha256:$requirementsSha,repository:$repository,commitSha:$commitSha,workflow:$workflow,
+             workflowRunId:$runId,workflowRunAttempt:$runAttempt}
+          ' > "$OUTDIR/provenance.json"
+          jq empty "$OUTDIR/provenance.json"
+          echo "Gate 1 provenance generated successfully."
+
+      - name: Prepare RARA execution package
+        shell: bash
+        env:
+          JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+          REQUIREMENTS_SHA: ${{ steps.requirements.outputs.requirements_sha }}
+        run: |
+          set -euo pipefail
+          OUTDIR=".control/${JIRA_KEY}"
+          jq --arg requirementsHash "$REQUIREMENTS_SHA" '. + {execution:{mode:"PIPELINE",agent:"RARA",agentDefinition:".github/agents/rara.agent.md",requirementsHashReference:$requirementsHash}}' \
+            "$OUTDIR/requirements.json" > "$OUTDIR/rara-input.json"
+          jq empty "$OUTDIR/rara-input.json"
+          echo "RARA execution package generated."
+
+      - name: Set Gate 1 status
+        id: gate-state
+        shell: bash
+        env:
+          JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+          REQUIREMENTS_SHA: ${{ steps.requirements.outputs.requirements_sha }}
+        run: |
+          set -euo pipefail
+          OUTDIR=".control/${JIRA_KEY}"
+          jq -n --arg jiraKey "$JIRA_KEY" --arg requirementsSha "$REQUIREMENTS_SHA" '
+            {schemaVersion:"1.0",gate:"GATE_1_INTAKE_CONTROL",jiraKey:$jiraKey,requirementsSha256:$requirementsSha,
+             intakeValidation:"PASSED",requirementsSnapshot:"CREATED",provenance:"PASSED",raraInput:"CREATED",
+             raraAssessment:"PENDING",deterministicDecision:"WAITING_FOR_RARA_ASSESSMENT",tddHandoverAllowed:false}
+          ' > "$OUTDIR/gate-state.json"
+          jq empty "$OUTDIR/gate-state.json"
+          echo "gate_status=WAITING_FOR_RARA_ASSESSMENT" >> "$GITHUB_OUTPUT"
+          echo "Status: WAITING_FOR_RARA_ASSESSMENT"
+
+      - name: Publish Gate 1 preparation summary
+        if: always()
+        shell: bash
+        env:
+          JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+        run: |
+          set -euo pipefail
+          DIR=".control/${JIRA_KEY}"
+          if [[ ! -f "$DIR/gate-state.json" ]]; then
+            echo "# Gate 1 - Intake Control" >> "$GITHUB_STEP_SUMMARY"
+            echo "Gate preparation failed before evidence generation." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          HASH=$(jq -r '.requirementsSha256' "$DIR/gate-state.json")
+          STATE=$(jq -r '.deterministicDecision' "$DIR/gate-state.json")
+          {
+            echo "# Gate 1 - Intake Control"
+            echo "**Jira Story:** ${JIRA_KEY}"
+            echo "**Requirements SHA-256:** ${HASH}"
+            echo "**Intake validation:** PASSED"
+            echo "**Requirements snapshot:** CREATED"
+            echo "**Provenance:** PASSED"
+            echo "**RARA input:** CREATED"
+            echo "**RARA assessment:** PENDING"
+            echo "**Gate state:** ${STATE}"
+            echo "**TDD handover:** NOT ALLOWED"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Gate 1 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-1-${{ steps.jira.outputs.jira_key }}
+          path: .control/${{ steps.jira.outputs.jira_key }}/
+          if-no-files-found: error
+          retention-days: 90
