@@ -1,0 +1,188 @@
+name: Jira Agentic AI POC - Dummy
+
+on:
+  workflow_dispatch:
+    inputs:
+      jira_key:
+        description: "Dummy Jira Story key"
+        required: true
+        default: "SCRUM-123"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      # -----------------------------------------------------
+      # 1. Checkout repository
+      # -----------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # -----------------------------------------------------
+      # 2. Get Jira key from manual input
+      # -----------------------------------------------------
+      - name: Extract Jira key
+        id: jira
+        shell: bash
+        env:
+          JIRA_KEY: ${{ inputs.jira_key }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$JIRA_KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
+            echo "Invalid Jira key: $JIRA_KEY"
+            exit 1
+          fi
+
+          echo "jira_key=$JIRA_KEY" >> "$GITHUB_OUTPUT"
+          echo "Jira key validated: $JIRA_KEY"
+
+      # -----------------------------------------------------
+      # 3. Create FAKE Jira response
+      #    This replaces the real Jira API call.
+      # -----------------------------------------------------
+      - name: Create dummy Jira Story
+        shell: bash
+        env:
+          JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+        run: |
+          set -euo pipefail
+
+          cat > jira-response.json <<EOF
+          {
+            "key": "${JIRA_KEY}",
+            "fields": {
+              "summary": "Add login validation",
+              "description": "Implement username and password validation.",
+              "acceptanceCriteria": "Valid credentials allow login. Invalid credentials show an error.",
+              "technicalSpecification": "Implement validation in the authentication service.",
+              "uiUxDetails": "Display validation errors below the login form.",
+              "status": {
+                "name": "Ready"
+              },
+              "issuetype": {
+                "name": "Story"
+              },
+              "updated": "2026-12-03T10:00:00.000+0000"
+            }
+          }
+          EOF
+
+          echo "Dummy Jira Story created:"
+          cat jira-response.json
+
+      # -----------------------------------------------------
+      # 4. Validate dummy Jira Story
+      # -----------------------------------------------------
+      - name: Validate Jira Story
+        shell: bash
+        env:
+          EXPECTED_JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+        run: |
+          set -euo pipefail
+
+          KEY=$(jq -r '.key // empty' jira-response.json)
+          SUMMARY=$(jq -r '.fields.summary // empty' jira-response.json)
+          STATUS=$(jq -r '.fields.status.name // empty' jira-response.json)
+          TYPE=$(jq -r '.fields.issuetype.name // empty' jira-response.json)
+
+          echo "Jira Key: $KEY"
+          echo "Summary: $SUMMARY"
+          echo "Status: $STATUS"
+          echo "Work Type: $TYPE"
+
+          if [[ "$KEY" != "$EXPECTED_JIRA_KEY" ]]; then
+            echo "Jira key mismatch."
+            exit 1
+          fi
+
+          if [[ "$STATUS" != "Ready" ]]; then
+            echo "Story is not Ready."
+            exit 1
+          fi
+
+          if [[ "$TYPE" != "Story" ]]; then
+            echo "Work item is not a Story."
+            exit 1
+          fi
+
+          echo "Dummy Jira Story validation successful."
+
+      # -----------------------------------------------------
+      # 5. Build canonical agent context
+      # -----------------------------------------------------
+      - name: Build canonical Gate 1 context
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          jq '
+          {
+            schemaVersion: "1.0",
+            source: {
+              system: "Jira Cloud - DUMMY",
+              jiraKey: .key,
+              updatedAt: .fields.updated
+            },
+            requirement: {
+              summary: .fields.summary,
+              description: .fields.description,
+              acceptanceCriteria: .fields.acceptanceCriteria,
+              technicalSpecification: .fields.technicalSpecification,
+              uiUxDetails: .fields.uiUxDetails
+            },
+            classification: {
+              status: .fields.status.name,
+              workType: .fields.issuetype.name
+            }
+          }
+          ' jira-response.json > agent-context.json
+
+          jq empty agent-context.json
+
+          echo "Canonical Gate 1 context created:"
+          cat agent-context.json
+
+      # -----------------------------------------------------
+      # 6. Validate canonical context
+      # -----------------------------------------------------
+      - name: Validate canonical Gate 1 context
+        shell: bash
+        env:
+          EXPECTED_JIRA_KEY: ${{ steps.jira.outputs.jira_key }}
+        run: |
+          set -euo pipefail
+
+          SCHEMA=$(jq -r '.schemaVersion' agent-context.json)
+          KEY=$(jq -r '.source.jiraKey' agent-context.json)
+          STATUS=$(jq -r '.classification.status' agent-context.json)
+          TYPE=$(jq -r '.classification.workType' agent-context.json)
+
+          [[ "$SCHEMA" == "1.0" ]] || {
+            echo "Unsupported schema."
+            exit 1
+          }
+
+          [[ "$KEY" == "$EXPECTED_JIRA_KEY" ]] || {
+            echo "Jira key mismatch."
+            exit 1
+          }
+
+          [[ "$STATUS" == "Ready" ]] || {
+            echo "Invalid Jira status."
+            exit 1
+          }
+
+          [[ "$TYPE" == "Story" ]] || {
+            echo "Not a Story."
+            exit 1
+          }
+
+          echo "Canonical Gate 1 context validation successful."
+
+      # ---------------------------
